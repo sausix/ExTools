@@ -15,9 +15,7 @@ from logging import getLogger
 from typing import Iterable, Optional, Callable, Any, Generator, Type
 from functools import partial
 
-# from extronlib.system import File
-
-__VERSION__ = "0.0.1"
+__VERSION__ = "0.0.2"
 
 logger = getLogger(__name__)
 

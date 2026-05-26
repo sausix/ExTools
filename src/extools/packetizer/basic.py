@@ -11,7 +11,7 @@ Some common packetizer implementations.
 
 from typing import Optional, Callable
 
-from extools.packetizer import RegExFirstGroupAsBytesPacketizer
+from extools.packetizer import RegExFirstGroupAsBytesPacketizer, LineEndPacketizer
 
 
 class STXETX(RegExFirstGroupAsBytesPacketizer):
@@ -24,6 +24,17 @@ class STXETX(RegExFirstGroupAsBytesPacketizer):
 
     def __repr__(self):
         return f"{type(self).__name__}()"
+
+
+class CRLF(LineEndPacketizer):
+    def __init__(self, buffer_max_size=10240, include_line_ending=False,
+                 packet_callback: Optional[Callable[[bytes], None]] = None):
+        LineEndPacketizer.__init__(self,
+                                   b"\r\n",
+                                   buffer_max_size=buffer_max_size,
+                                   include_line_ending=include_line_ending,
+                                   packet_callback=packet_callback
+                                   )
 
 
 def test_stx_etx_packettizer():

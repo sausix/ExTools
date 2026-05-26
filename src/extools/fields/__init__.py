@@ -24,6 +24,7 @@ import re
 from logging import getLogger
 from enum import IntFlag, auto
 from typing import Callable, Any, Generator, ParamSpec, Optional, Generic, TypeVar, overload, NoReturn
+from time import monotonic
 
 from extools import (safe_call, safe_call_return, re_pattern_repr, iter_merged_class_members,
                      iter_mros, FuncCaller, callable_args_count)
@@ -37,7 +38,7 @@ logger = getLogger(__name__)
 DEBUG = False
 
 P = ParamSpec("P")
-T = TypeVar("T")
+FieldValueType = TypeVar("FieldValueType")
 
 
 class DataReceiveHandler:
@@ -47,7 +48,7 @@ class DataReceiveHandler:
     Basically represents a RegEx pattern and a given class method handling a matching result.
     """
 
-    __slots__ = ("pattern", "pattern_repr", "cls_receive_func", "continue_matching")
+    __slots__ = "pattern", "pattern_repr", "cls_receive_func", "continue_matching"
 
     def __init__(self, pattern: re.Pattern[bytes],
                  cls_receive_func: Callable[["FieldsBase", re.Match[bytes]], None],
@@ -61,7 +62,7 @@ class DataReceiveHandler:
         return f"{type(self).__name__}({self.pattern_repr} -> {self.cls_receive_func})"
 
 
-class DataReceiveHandlerForField(DataReceiveHandler, Generic[T]):
+class DataReceiveHandlerForField(DataReceiveHandler, Generic[FieldValueType]):
     """
     Early instance for FieldsBase classes.
     Used to store information during decorator execution time.
@@ -69,14 +70,15 @@ class DataReceiveHandlerForField(DataReceiveHandler, Generic[T]):
     receive new values.
     """
 
-    __slots__ = ("field", )
+    __slots__ = "field", "query"
 
-    def __init__(self, field: "Field[T]", pattern: re.Pattern[bytes],
-                 cls_receive_func: Callable[["FieldsBase", re.Match[bytes]], T],
+    def __init__(self, field: "Field[FieldValueType]", pattern: re.Pattern[bytes], query: Optional[bytes],
+                 cls_receive_func: Callable[["FieldsBase", re.Match[bytes]], FieldValueType],
                  continue_matching: bool):
 
         DataReceiveHandler.__init__(self, pattern, cls_receive_func, continue_matching)
         self.field = field
+        self.query = query
 
     def __repr__(self):
         return f"{type(self).__name__}({self.pattern_repr} -> {self.cls_receive_func} -> {self.field!r})"
@@ -127,23 +129,32 @@ class BoundDataReceiveHandler:
         return f"{type(self).__name__}({self._instance} '{self._pattern_repr}'? -> {self._cls_match_func})"
 
 
-class BoundDataReceiveHandlerForField(BoundDataReceiveHandler, Generic[T]):
+class BoundDataReceiveHandlerForField(BoundDataReceiveHandler, Generic[FieldValueType]):
     """
     Method handler for FieldsBase instance objects. Bound to a RegEx pattern and a BoundField.
     The instance can be called with a bytes argument. On a match the BoundField's value is being updated.
     """
 
-    __slots__ = "_bound_field",
+    __slots__ = "_bound_field", "_query"
 
     def __init__(self,
                  instance: "FieldsBase",
                  pattern: re.Pattern[bytes],
-                 cls_match_parser_func: Callable[["FieldsBase", re.Match[bytes]], T],
-                 bound_field: "BoundField[T]",
+                 cls_match_parser_func: Callable[["FieldsBase", re.Match[bytes]], FieldValueType],
+                 bound_field: "BoundField[FieldValueType]",
+                 query: Optional[bytes],
                  continue_matching: bool):
         self._bound_field = bound_field
-
+        self._query = query
         BoundDataReceiveHandler.__init__(self, instance, pattern, cls_match_parser_func, continue_matching)
+
+    @property
+    def bound_field(self) -> "BoundField[FieldValueType]":
+        return self._bound_field
+
+    @property
+    def query(self) -> Optional[bytes]:
+        return self._query
 
     def __call__(self, data: bytes) -> bool:
         m = self._check_match(data)
@@ -156,15 +167,19 @@ class BoundDataReceiveHandlerForField(BoundDataReceiveHandler, Generic[T]):
             print("Final value for BoundField:", parsed_data)
 
         # Update the value in the field
-        self._bound_field.received_value(True, parsed_data)
+        self._bound_field.received_value(parsed_data)
         return self._continue_matching  # Continue depending on this handler's preference.
 
     def __repr__(self):
+        query = ""
+        if self.query:
+            query = f"/[query:{self.query!r}]"
+
         return (f"{type(self).__name__}({self._instance}"
-                f" '{self._pattern_repr}'? -> {self._cls_match_func}.{self._bound_field})")
+                f" {self._pattern_repr}{query} -> {self._cls_match_func}.{self._bound_field})")
 
 
-class DataSendHandler(Generic[T]):
+class DataSendHandler(Generic[FieldValueType]):
     """
     Early instance for FieldsBase classes.
     Used to store information during decorator execution time.
@@ -173,7 +188,7 @@ class DataSendHandler(Generic[T]):
 
     __slots__ = "field", "cls_send_func",
 
-    def __init__(self, field: "Field[T]", cls_send_func: Callable[["FieldsBase", T], Any]):
+    def __init__(self, field: "Field[FieldValueType]", cls_send_func: Callable[["FieldsBase", FieldValueType], Any]):
         self.field = field
         self.cls_send_func = cls_send_func
 
@@ -181,18 +196,21 @@ class DataSendHandler(Generic[T]):
         return f"{type(self).__name__}({self.field!r} -> {self.cls_send_func})"
 
 
-def just_pass_through_value(_instance: "FieldsBase", _field: "BoundField[T]", set_value: Any) -> T:
+def just_pass_through_value(_instance: "FieldsBase",
+                            _field: "BoundField[FieldValueType]",
+                            set_value: Any
+                            ) -> FieldValueType:
     """Basic implementation of a validator. Validates everything and returns the same value."""
     return set_value
 
 
-class Field(Generic[T]):
+class Field(Generic[FieldValueType]):
     """
     Base class for Fields on classes.
     The class has to inherit from FieldsBase
     """
 
-    __slots__ = ("default", "emulated", "value_set_validator", "access")
+    __slots__ = "default", "emulated", "value_set_validator", "access"
 
     DEFAULT_VALIDATOR = just_pass_through_value
 
@@ -202,11 +220,21 @@ class Field(Generic[T]):
         RW = ReadOnly | WriteOnly
 
     def __init__(self, *,
-                 default: Optional[T] = None,
+                 default: Optional[FieldValueType] = None,
                  emulated=True,
                  access=Access.RW,
                  value_set_validator:
-                 Optional[Callable[["FieldsBase", "BoundField[T]", Any], T] | Callable[[Any], T]] = None
+                 Optional[
+                     Callable[
+                         ["FieldsBase", "BoundField[FieldValueType]", Any],
+                         FieldValueType
+                     ]
+                     |
+                     Callable[
+                         [Any],
+                         FieldValueType
+                     ]
+                 ] = None
                  ):
         self.default = default  # Default value
         self.emulated = emulated  # Emulated feedback from local changes or else "live"
@@ -229,24 +257,27 @@ class Field(Generic[T]):
         self.value_set_validator = value_set_validator, args_count == 3
 
     @overload
-    def __get__(self, instance: None, owner: type) -> "Field[T]": ...
+    def __get__(self, instance: None, owner: type) -> "Field[FieldValueType]": ...
 
     @overload
-    def __get__(self, instance: "FieldsBase", owner: type | None = None) -> "BoundField[T]": ...
+    def __get__(self, instance: "FieldsBase", owner: type | None = None) -> "BoundField[FieldValueType]": ...
 
-    def __get__(self, instance: "FieldsBase | None", owner: type | None = None) -> "Field[T] | BoundField[T]":
+    def __get__(self,
+                instance: "FieldsBase | None",
+                owner: type | None = None
+                ) -> "Field[FieldValueType] | BoundField[FieldValueType]":
         if instance is None:
             return self
         return instance._get_bound_field(self)  # noqa: Access to a protected member _get_bound_field of a class
 
-    def __set__(self, instance: "FieldsBase", value: T) -> NoReturn:
+    def __set__(self, instance: "FieldsBase", value: FieldValueType) -> NoReturn:
         # A common oopsie
         raise AttributeError(
             f"Cannot assign directly to field. "
             f"Use device.fieldname.value = ... instead."
         )
 
-    def receive(self, pattern: re.Pattern[bytes] | bytes | str, continue_matching=False):
+    def receive(self, pattern: re.Pattern[bytes] | bytes | str, query: Optional[bytes] = None, continue_matching=False):
         """
         Decorator which assigns a RegEx pattern to a function
         which translates the Match into pure field data.
@@ -269,11 +300,11 @@ class Field(Generic[T]):
 
             p = pattern
 
-        def receive_wrapper(cls_receive_func: Callable[["FieldsBase", re.Match[bytes]], T]):
-            return DataReceiveHandlerForField(self, p, cls_receive_func, continue_matching)
+        def receive_wrapper(cls_receive_func: Callable[["FieldsBase", re.Match[bytes]], FieldValueType]):
+            return DataReceiveHandlerForField(self, p, query, cls_receive_func, continue_matching)
         return receive_wrapper
 
-    def send(self, cls_send_func: Callable[["FieldsBase", T], bytes]):
+    def send(self, cls_send_func: Callable[["FieldsBase", FieldValueType], bytes]):
         """
         Decorator to assign a function which translates the field value into bytes.
         """
@@ -292,7 +323,7 @@ class Field(Generic[T]):
         return f"{type(self).__name__}(default={self.default!r}, {'EMULATED' if self.emulated else 'LIVE'}{access})"
 
 
-class BoundField(Generic[T]):
+class BoundField(Generic[FieldValueType]):
     """
     The live Field representation on a FieldsBase instance object.
     Stores a value, its default and other meta data.
@@ -310,32 +341,34 @@ class BoundField(Generic[T]):
         "_on_changed_handler",
         "_on_updated_handler",
         "_send_cls_func",
-        "_value_set_validator"
+        "_value_set_validator",
+        "_value_timestamp"
     )
 
-    def __init__(self, name: str, instance: "FieldsBase", field_def: Field[T],
-                 send_cls_func: Optional[Callable[["FieldsBase", T], bytes]] = None):
+    def __init__(self, name: str, instance: "FieldsBase", field_def: Field[FieldValueType],
+                 send_cls_func: Optional[Callable[["FieldsBase", FieldValueType], bytes]] = None):
         self._instance = instance
         self._field_def = field_def
         self._emulated = field_def.emulated
         self._default = field_def.default
         self._name = name
         self._value = self._default
-        self._on_changed_handler: list[Callable[[T], None]] = []
-        self._on_updated_handler: list[Callable[[T], None]] = []
+        self._on_changed_handler: list[Callable[[FieldValueType], None]] = []
+        self._on_updated_handler: list[Callable[[FieldValueType], None]] = []
         self._send_cls_func = send_cls_func
         self._value_set_validator = field_def.value_set_validator
+        self._value_timestamp: Optional[float] = None
 
-    def on_changed(self, callback: Callable[[T], None]) -> Callable[[T], None]:
+    def on_changed(self, callback: Callable[[FieldValueType], None]) -> Callable[[FieldValueType], None]:
         self._on_changed_handler.append(callback)
         return callback
 
-    def on_updated(self, callback: Callable[[T], None]) -> Callable[[T], None]:
+    def on_updated(self, callback: Callable[[FieldValueType], None]) -> Callable[[FieldValueType], None]:
         self._on_updated_handler.append(callback)
         return callback
 
     @overload
-    def create_setter_func(self, /, *, name: str = "Setter func name for debugging") -> Callable[[T], None]:
+    def create_setter_func(self, /, *, name: str = "Setter funcname for debugging") -> Callable[[FieldValueType], None]:
         """
         Returns a setter function to this Field which accepts one argument carrying the new value.
         power_cmd = device.power.create_setter_func()
@@ -344,7 +377,10 @@ class BoundField(Generic[T]):
         """
 
     @overload
-    def create_setter_func(self, value: T, /, *, name: str = "Setter func name for debugging") -> Callable[[], None]:
+    def create_setter_func(self,
+                           value: FieldValueType, /, *,
+                           name: str = "Setter funcname for debugging"
+                           ) -> Callable[[], None]:
         """
         Returns a setter function to this Field with a fixed argument.
         power_on = device.power.create_setter_func(True)
@@ -352,7 +388,10 @@ class BoundField(Generic[T]):
         power_on()
         """
 
-    def create_setter_func(self, *arg: T, name: str = "a_setter_func") -> Callable[[T], None] | Callable[[], None]:
+    def create_setter_func(self,
+                           *arg: FieldValueType,
+                           name: str = "a_setter_func"
+                           ) -> Callable[[FieldValueType], None] | Callable[[], None]:
         if self._field_def.access is Field.Access.ReadOnly:
             raise TypeError("'create_setter_func' does not apply to ReadOnly fields.")
 
@@ -362,7 +401,7 @@ class BoundField(Generic[T]):
         return FuncCaller(name, value_property.fset, self, *arg)
 
     @property
-    def value(self) -> T:
+    def value(self) -> FieldValueType:
         """
         Official getter interface to the value behind the Field.
         """
@@ -372,7 +411,7 @@ class BoundField(Generic[T]):
         return self._value
 
     @value.setter
-    def value(self, new_value: T):
+    def value(self, new_value: FieldValueType):
         """
         Official setter interface to assign a new value and trigger handlers.
         """
@@ -389,12 +428,12 @@ class BoundField(Generic[T]):
             new_value = validator(new_value)
 
         # Process further logic after validation
-        self.received_value(False, new_value)
+        self.received_value(new_value, is_live_change=False)
 
         # Process send chain
         self.send_value()
 
-    def received_value(self, is_live_change: bool, new_value: T):
+    def received_value(self, new_value: FieldValueType, is_live_change=True):
         """
         New value set or received by received_packet_for_fields()
         """
@@ -404,6 +443,9 @@ class BoundField(Generic[T]):
 
         # Store new value
         self._value = new_value
+
+        # Remember time of the current value's arrival
+        self._value_timestamp = monotonic()
 
         # It has been changed and emulated values are ok.
         if changed and (is_live_change or self._emulated):
@@ -438,14 +480,32 @@ class BoundField(Generic[T]):
         self._instance.processed_by_fields(send_cmd)
 
     @property
-    def default(self) -> T:
+    def default(self) -> FieldValueType:
         return self._default
 
-    def _call_on_changed_handler(self, new_value: T):
+    @property
+    def age(self) -> Optional[float]:
+        """
+        Returns the age of a value in seconds or None if unknown.
+        Basically a measurement for the urgency to send a query command to get an up to date value.
+        """
+        if self._value_timestamp is None:
+            return None
+        return monotonic() - self._value_timestamp
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def access(self) -> Field.Access:
+        return self._field_def.access
+
+    def _call_on_changed_handler(self, new_value: FieldValueType):
         for h in self._on_changed_handler:
             safe_call(h, new_value)
 
-    def _call_on_updated_handler(self, new_value: T):
+    def _call_on_updated_handler(self, new_value: FieldValueType):
         for h in self._on_updated_handler:
             safe_call(h, new_value)
 
@@ -459,6 +519,8 @@ class FieldsBase:
 
     Fields can be defined as Class attributes and then wired by decorators.
     """
+    __slots__ = "__fields_to_boundfields", "__data_receive_handler"
+
     def __init__(self):
         self.__fields_to_boundfields: dict[Field[Any], BoundField[Any]] = {}
         self.__data_receive_handler: list[BoundDataReceiveHandler] = []
@@ -466,7 +528,7 @@ class FieldsBase:
         field_send_handler_mapping: dict[Field[Any], DataSendHandler] = {}
         data_receive_handler_mapping: dict[str, DataReceiveHandler] = {}
         other_members_mapping: dict[str, Any] = {}
-
+        # TODO: Combine and optimize rounds?
         # Round 1
         # Iterate over all attributes only once!
         # Focus on class members of this class and derived ones.
@@ -513,6 +575,7 @@ class FieldsBase:
                     data_receive_handler_def.pattern,
                     data_receive_handler_def.cls_receive_func,
                     bound_field,
+                    data_receive_handler_def.query,
                     data_receive_handler_def.continue_matching
                 )
 
@@ -523,6 +586,9 @@ class FieldsBase:
                     data_receive_handler_def.cls_receive_func,
                     data_receive_handler_def.continue_matching
                 )
+            else:
+                # Not a DataReceiveHandler
+                continue
 
             setattr(self, attr, bound_data_receive_handler)
             self.__data_receive_handler.append(bound_data_receive_handler)
@@ -547,6 +613,19 @@ class FieldsBase:
         Yields all bound fields (BoundField) from an instance.
         """
         yield from self.__fields_to_boundfields.values()
+
+    def iter_receive_handlers(self) -> Generator[BoundDataReceiveHandler, None, None]:
+        yield from self.__data_receive_handler
+
+    def iter_receive_handlers_for_field(self) -> Generator[BoundDataReceiveHandlerForField, None, None]:
+        for drh in self.iter_receive_handlers():
+            if isinstance(drh, BoundDataReceiveHandlerForField):
+                yield drh
+
+    def iter_receive_handlers_for_field_with_query(self) -> Generator[BoundDataReceiveHandlerForField, None, None]:
+        for drh in self.iter_receive_handlers_for_field():
+            if drh.query is not None:
+                yield drh
 
     def received_packet_for_fields(self, data: bytes):
         """
@@ -574,7 +653,7 @@ class FieldsBase:
 def fields(cls: type[FieldsBase]) -> Generator[Field[Any], None, None]:
     members: dict[str, Any] = {}
 
-    for base in reversed(cls.mro()):
+    for base in reversed(type.mro(cls)):
         members.update(base.__dict__)
 
     for member in members.values():

@@ -11,10 +11,13 @@ DeviceIO for managing connections to devices and basic packet processing for sen
 
 from typing import Optional, Callable, Any, TypeVar, Generic
 from logging import getLogger
+from time import monotonic
 
 from extronlib.interface import EthernetClientInterface
 from extronlib.system import Timer
 
+from extools.fields import FieldsBase
+from extools.fields.basic import BoolField
 from extools.packetizer import BasePacketizer
 from extools import safe_call
 
@@ -28,7 +31,7 @@ DC = TypeVar("DC", bound="DeviceConnection")  # Any DeviceConnection subtype
 logger = getLogger(__name__)
 
 
-class DeviceConnection:
+class DeviceConnection(FieldsBase):
     """
     Base class for all kinds of device connections.
 
@@ -37,7 +40,14 @@ class DeviceConnection:
     - self._on_receive: Current entry method for the backend on received data.
     - self.Receive: Property to get or set an event handler function.
     - self.on_receive: Default event handler method which gets called if self.Receive hasn't been changed.
+    - last_rx, last_tx tracking
+    - Field "connected" for status
     """
+    __slots__ = "_encoding", "_on_receive", "_last_rx", "_last_tx"
+
+    # Status of being connected or not (or undefined: None)
+    connected = BoolField(default=None, access=BoolField.Access.ReadOnly)
+
     def __init__(self, encoding="utf-8"):
         """
         Customize subclasses' __init__ and add specific arguments like "host", "port", ...
@@ -48,6 +58,20 @@ class DeviceConnection:
         """
         self._encoding = encoding
         self._on_receive: Callable[[bytes], None] = self.on_receive
+        self._last_rx: Optional[float] = None
+        self._last_tx: Optional[float] = None
+
+        if type(self) is DeviceConnection:
+            raise NotImplementedError("This base class is not meant for direct instantiation.")
+        FieldsBase.__init__(self)
+
+    @property
+    def last_rx(self) -> Optional[float]:
+        return self._last_rx
+
+    @property
+    def last_tx(self) -> Optional[float]:
+        return self._last_tx
 
     @property
     def encoding(self) -> str:
@@ -83,6 +107,8 @@ class _IPConnection(DeviceConnection):
     """
     Intermediate helper class for subclasses basically relying on extronlib.interface.EthernetClientInterface
     """
+    __slots__ = "_host", "_port", "_protocol", "_connection"
+
     def __init__(self, host: str, port: int, protocol: str,
                  credentials: Optional[tuple[str, str]] = None,
                  buffersize: int = 4096,
@@ -98,6 +124,8 @@ class _IPConnection(DeviceConnection):
     def __ethernet_connection_received(self, _connection: EthernetClientInterface, new_data: bytes):
         if DEBUG:
             print(repr(self), "received:", new_data)
+        self._last_rx = monotonic()
+        self.connected.received_value(True)
         safe_call(self._on_receive, new_data)
 
     def __ethernet_connection_error(self, *args):
@@ -109,6 +137,7 @@ class _IPConnection(DeviceConnection):
         if DEBUG:
             print(repr(self), "sending:", data)
         self._connection.Send(data)
+        self._last_tx = monotonic()
 
     def __repr__(self):
         return f"{type(self).__name__}({self._protocol}://{self._host}:{self._port})"
@@ -116,6 +145,9 @@ class _IPConnection(DeviceConnection):
 
 class _StreamConnection(_IPConnection):
     DEFAULT_AUTO_RECONNECT = 5
+
+    __slots__ = ("_handler_connected", "_handler_disconnected", "__reconnect_timer", "_auto_reconnect",
+                 "_connect_timeout", "_connect_wanted")
 
     def __init__(self,
                  host: str, port: int, protocol: str,
@@ -164,12 +196,18 @@ class _StreamConnection(_IPConnection):
     def __ethernet_connection_connected(self, _connection: EthernetClientInterface, _state: str):
         if DEBUG:
             print(repr(self), "Backend has connected.")
+        self._last_rx = None
+        self._last_tx = None
+        self.connected.received_value(True)
         safe_call(self._handler_connected)
 
     def __ethernet_connection_disconnected(self, _connection: EthernetClientInterface, _state: str):
         if DEBUG:
             print(repr(self), "Backend has disconnected.")
+        self.connected.received_value(False)
         safe_call(self._handler_disconnected)
+        self._last_rx = None
+        self._last_tx = None
         if isinstance(self.__reconnect_timer, Timer):
             # We want automatic reconnect. Restart the timer to a full cycle.
             self.__reconnect_timer.Restart()
@@ -212,6 +250,8 @@ class _StreamConnection(_IPConnection):
             self.__reconnect_timer.Stop()
 
         self._connection.Disconnect()
+        self._last_rx = None
+        self._last_tx = None
 
     @property
     def is_connected(self) -> bool:
@@ -249,6 +289,8 @@ class DeviceIO(Generic[DC, P]):
     - The packetizer calls a handler on each packetized bytes as payload.
     - A connection property allowing control of the connection.
     """
+    __slots__ = "__connection", "__packetizer"
+
     def __init__(self,
                  connection: DC,
                  packetizer: P,

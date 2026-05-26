@@ -15,6 +15,7 @@ The available connection implementations including:
 
 from typing import Optional
 from enum import StrEnum
+from time import monotonic
 
 from extronlib.interface import SerialInterface
 from extronlib.device import ProcessorDevice, SPDevice, AdapterDevice
@@ -23,10 +24,12 @@ from extools import safe_call
 from extools.deviceio import DeviceConnection, _StreamConnection, _IPConnection  # noqa
 
 
-__all__ = ("TCPConnection", "SSHConnection", "UDPConnection", "SerialConnection")
+__all__ = ("TCPConnection", "SSHConnection", "UDPConnection", "SerialConnection", "SerialPortDevice")
 
 
 DEBUG = False
+
+SerialPortDevice = ProcessorDevice | SPDevice | AdapterDevice
 
 
 class TCPConnection(_StreamConnection):
@@ -76,7 +79,9 @@ class SerialConnection(DeviceConnection):
         RS422 = "RS422"
         RS485 = "RS485"
 
-    def __init__(self, host: AdapterDevice | ProcessorDevice | SPDevice,
+    __slots__ = "_repr_data", "_connection"
+
+    def __init__(self, host: SerialPortDevice,
                  port: str,
                  baud=9600, data=8, parity=PARITY.NONE, stop=1, flowcontrol=FLOWCONTROL.OFF,
                  chardelay: float | int = 0, mode=MODE.RS232,
@@ -93,11 +98,14 @@ class SerialConnection(DeviceConnection):
     def __serial_connection_rx(self, _connection: SerialInterface, data: bytes):
         if DEBUG:
             print(repr(self), "received:", data)
+        self._last_rx = monotonic()
+        self.connected.received_value(True)
         safe_call(self._on_receive, data)
 
     def send(self, data: bytes):
         if DEBUG:
             print(repr(self), "sending:", data)
+        self._last_tx = monotonic()
         self._connection.Send(data)
 
     def __repr__(self):

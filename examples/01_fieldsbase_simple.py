@@ -16,9 +16,10 @@ Standalone and locally runnable examples for Fields:
 - Subscribing to changes
 """
 
+from time import sleep
 from enum import IntEnum, auto
 
-from extools.fields import FieldsBase, BoundField
+from extools.fields import FieldsBase, BoundField, fields
 from extools.fields.basic import StrField, IntField, BoolField, ChoiceField, EnumField
 
 
@@ -147,6 +148,13 @@ p.certification.value = "EAP"
 print(p.certification.value)
 #  > EAP
 
+# Track age of values. A value may be required to be quite up to date and a query function can read the age attribute.
+print("age before:", p.certification.age)
+#  > age before: 3.600000127335079e-06
+sleep(1)
+print("age after:", p.certification.age)
+#  > age after: 1.001129000000219
+
 # p.certification.value = "Guru"
 # ValueError: Invalid value for ProgrammerCertification: 'Guru'
 
@@ -166,3 +174,11 @@ print(type(p.skills.value))  # <enum 'Skills'>
 
 
 print(p.skills.value == Skills.SOME)  # True
+
+# List fields of class
+for f in fields(Programmer):
+    print(f)
+
+# List bound fields of instance
+for f in p.fields():
+    print(f)

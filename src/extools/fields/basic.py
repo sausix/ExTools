@@ -33,15 +33,27 @@ class BoolField(Field[bool]):
     """
     Field which manages a boolean
     The special value BoolField.TOGGLE_VALUE can be assigned for an implicit toggle.
+    Some other well known values can be recognized and converted to the bool meaning. See: BOOL_FALSE, BOOL_TRUE.
     """
     __slots__ = ()
     TOGGLE_VALUE = _Sentinel("BoolField.TOGGLE_VALUE")
+
+    # Some well known aliases for bools
+    BOOL_FALSE = {"0", "false", "no", "n"}
+    BOOL_TRUE = {"1", "true", "yes", "y"}
 
     @classmethod
     def _bool_validator(cls, _instance: "FieldsBase", field: "BoundField[bool]", set_value: Any) -> bool:
         if set_value is BoolField.TOGGLE_VALUE:
             set_value = not field.value
+        elif isinstance(set_value, str):
+            lower = set_value.lower()
+            if lower in cls.BOOL_FALSE:
+                return False
+            elif lower in cls.BOOL_TRUE:
+                return True
 
+        # Just bool them. Regular logic.
         return bool(set_value)
 
     DEFAULT_VALIDATOR = _bool_validator

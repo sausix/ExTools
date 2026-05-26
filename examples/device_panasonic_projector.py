@@ -139,15 +139,15 @@ class PanasonicProjector(Projector, DeviceIO):
 
         if self._poll_func == b"QPW":
             state = m.group(1) == b"001"
-            self.power.received_value(True, state)
+            self.power.received_value(state)
 
         if self._poll_func == b"QFZ":
             state = m.group(1) == b"1"
-            self.freeze.received_value(True, state)
+            self.freeze.received_value(state)
 
         if self._poll_func == b"QSH":
             state = m.group(1) == b"1"
-            self.videomute.received_value(True, state)
+            self.videomute.received_value(state)
 
         print("Queried", self._poll_func, state)
         self._poll_func = ""

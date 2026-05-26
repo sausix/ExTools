@@ -210,3 +210,6 @@ __marimo__/
 layout/
 *.dat
 *.json
+
+# ExTools Internals
+src/emulated/
