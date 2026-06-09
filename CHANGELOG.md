@@ -1,6 +1,18 @@
 # Changelog of ExTools
 
 
+## 0.0.3 (2026-06-10)
+- Seperated `extools.connections` from `DeviceIO`.
+- Connections now have fields `rx_timeout` and `tx_timeout`.
+- `VirtualDeviceConnection`, `VirtualProjector` for testing drivers and for demos.
+- DeviceIO now has direct `send` and `send_text` methods piped directly to the connection.
+- DeviceIO now supports overridable methods `on_rx_timeout` and `on_tx_timeout` from underlaying connection instance.
+- DeviceIO now has direct access to the fields `rx_timeout`, `tx_timeout` and `connected` from underlaying connection instance.
+- Custom `FieldsDevice.packet_to_fields` overload to intercept current query responses.
+- Renamed some methods
+- Updated examples
+
+
 ## 0.0.2 (2026-05-26)
 - DeviceConnection and subclasses:
   - Are now a FieldsDevices and features a BoolField "connected".

@@ -15,7 +15,7 @@ from logging import getLogger
 from typing import Iterable, Optional, Callable, Any, Generator, Type
 from functools import partial
 
-__VERSION__ = "0.0.2"
+__VERSION__ = "0.0.3"
 
 logger = getLogger(__name__)
 

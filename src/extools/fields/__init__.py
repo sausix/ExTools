@@ -29,8 +29,8 @@ from time import monotonic
 from extools import (safe_call, safe_call_return, re_pattern_repr, iter_merged_class_members,
                      iter_mros, FuncCaller, callable_args_count)
 
-__all__ = ("DataReceiveHandler", "DataReceiveHandlerForField", "BoundDataReceiveHandler",
-           "BoundDataReceiveHandlerForField", "DataSendHandler", "Field", "BoundField", "FieldsBase", "fields")
+__all__ = ("MatchReceiveHandler", "MatchReceiveHandlerForField", "BoundMatchReceiveHandler",
+           "BoundMatchReceiveHandlerForField", "DataSendHandler", "Field", "BoundField", "FieldsBase", "fields")
 
 logger = getLogger(__name__)
 
@@ -41,7 +41,7 @@ P = ParamSpec("P")
 FieldValueType = TypeVar("FieldValueType")
 
 
-class DataReceiveHandler:
+class MatchReceiveHandler:
     """
     Early instance for FieldsBase classes.
     Used to store information during decorator execution time.
@@ -62,7 +62,7 @@ class DataReceiveHandler:
         return f"{type(self).__name__}({self.pattern_repr} -> {self.cls_receive_func})"
 
 
-class DataReceiveHandlerForField(DataReceiveHandler, Generic[FieldValueType]):
+class MatchReceiveHandlerForField(MatchReceiveHandler, Generic[FieldValueType]):
     """
     Early instance for FieldsBase classes.
     Used to store information during decorator execution time.
@@ -76,7 +76,7 @@ class DataReceiveHandlerForField(DataReceiveHandler, Generic[FieldValueType]):
                  cls_receive_func: Callable[["FieldsBase", re.Match[bytes]], FieldValueType],
                  continue_matching: bool):
 
-        DataReceiveHandler.__init__(self, pattern, cls_receive_func, continue_matching)
+        MatchReceiveHandler.__init__(self, pattern, cls_receive_func, continue_matching)
         self.field = field
         self.query = query
 
@@ -84,7 +84,7 @@ class DataReceiveHandlerForField(DataReceiveHandler, Generic[FieldValueType]):
         return f"{type(self).__name__}({self.pattern_repr} -> {self.cls_receive_func} -> {self.field!r})"
 
 
-class BoundDataReceiveHandler:
+class BoundMatchReceiveHandler:
     """
     Method handler for FieldsBase instance objects. Bound to a RegEx pattern.
     The instance can be called with a bytes argument.
@@ -122,14 +122,13 @@ class BoundDataReceiveHandler:
             return True  # No match. Continue anyway.
 
         safe_call(self._cls_match_func, self._instance, m)
-
         return self._continue_matching  # Continue depending on this handler's preference.
 
     def __repr__(self):
         return f"{type(self).__name__}({self._instance} '{self._pattern_repr}'? -> {self._cls_match_func})"
 
 
-class BoundDataReceiveHandlerForField(BoundDataReceiveHandler, Generic[FieldValueType]):
+class BoundMatchReceiveHandlerForField(BoundMatchReceiveHandler, Generic[FieldValueType]):
     """
     Method handler for FieldsBase instance objects. Bound to a RegEx pattern and a BoundField.
     The instance can be called with a bytes argument. On a match the BoundField's value is being updated.
@@ -146,7 +145,8 @@ class BoundDataReceiveHandlerForField(BoundDataReceiveHandler, Generic[FieldValu
                  continue_matching: bool):
         self._bound_field = bound_field
         self._query = query
-        BoundDataReceiveHandler.__init__(self, instance, pattern, cls_match_parser_func, continue_matching)
+        BoundMatchReceiveHandler.__init__(self, instance, pattern, cls_match_parser_func, continue_matching)
+        bound_field._linked_receive_handlers.append(self)  # noqa: Access to a protected member of a class
 
     @property
     def bound_field(self) -> "BoundField[FieldValueType]":
@@ -188,9 +188,16 @@ class DataSendHandler(Generic[FieldValueType]):
 
     __slots__ = "field", "cls_send_func",
 
-    def __init__(self, field: "Field[FieldValueType]", cls_send_func: Callable[["FieldsBase", FieldValueType], Any]):
+    def __init__(self,
+                 field: "Field[FieldValueType]",
+                 cls_send_func: Optional[Callable[["FieldsBase", FieldValueType], Any]]
+                 ):
         self.field = field
         self.cls_send_func = cls_send_func
+
+    def __call__(self, func):
+        print(func)
+        self.cls_send_func = func
 
     def __repr__(self):
         return f"{type(self).__name__}({self.field!r} -> {self.cls_send_func})"
@@ -277,7 +284,11 @@ class Field(Generic[FieldValueType]):
             f"Use device.fieldname.value = ... instead."
         )
 
-    def receive(self, pattern: re.Pattern[bytes] | bytes | str, query: Optional[bytes] = None, continue_matching=False):
+    def receive(self,
+                pattern: re.Pattern[bytes] | bytes | str,
+                query: Optional[bytes] = None,
+                continue_matching=False
+                ) -> Callable[[Callable[["FieldsBase", re.Match[bytes]], FieldValueType]], MatchReceiveHandlerForField]:
         """
         Decorator which assigns a RegEx pattern to a function
         which translates the Match into pure field data.
@@ -301,15 +312,15 @@ class Field(Generic[FieldValueType]):
             p = pattern
 
         def receive_wrapper(cls_receive_func: Callable[["FieldsBase", re.Match[bytes]], FieldValueType]):
-            return DataReceiveHandlerForField(self, p, query, cls_receive_func, continue_matching)
+            return MatchReceiveHandlerForField(self, p, query, cls_receive_func, continue_matching)
         return receive_wrapper
 
-    def send(self, cls_send_func: Callable[["FieldsBase", FieldValueType], bytes]):
+    def send(self, cls_send_func: Optional[Callable[["FieldsBase", FieldValueType], bytes]] = None):
         """
         Decorator to assign a function which translates the field value into bytes.
         """
         if self.access is self.Access.ReadOnly:
-            raise TypeError("'senf' does not apply to ReadOnly fields.")
+            raise TypeError("'send' does not apply to ReadOnly fields.")
 
         return DataSendHandler(self, cls_send_func)
 
@@ -329,6 +340,7 @@ class BoundField(Generic[FieldValueType]):
     Stores a value, its default and other meta data.
     Allows easy subscription to updates and actual changes of the internal value.
     Also allows to export a setter function to this field value.
+    The age of a value is also being tracked.
     """
 
     __slots__ = (
@@ -342,11 +354,16 @@ class BoundField(Generic[FieldValueType]):
         "_on_updated_handler",
         "_send_cls_func",
         "_value_set_validator",
-        "_value_timestamp"
+        "_value_timestamp",
+        "_linked_receive_handlers"
     )
 
-    def __init__(self, name: str, instance: "FieldsBase", field_def: Field[FieldValueType],
-                 send_cls_func: Optional[Callable[["FieldsBase", FieldValueType], bytes]] = None):
+    def __init__(self,
+                 name: str,
+                 instance: "FieldsBase",
+                 field_def: Field[FieldValueType],
+                 send_cls_func: Optional[Callable[["FieldsBase", FieldValueType], bytes]]
+                 ):
         self._instance = instance
         self._field_def = field_def
         self._emulated = field_def.emulated
@@ -358,6 +375,7 @@ class BoundField(Generic[FieldValueType]):
         self._send_cls_func = send_cls_func
         self._value_set_validator = field_def.value_set_validator
         self._value_timestamp: Optional[float] = None
+        self._linked_receive_handlers: list[BoundMatchReceiveHandlerForField[FieldValueType]] = []
 
     def on_changed(self, callback: Callable[[FieldValueType], None]) -> Callable[[FieldValueType], None]:
         self._on_changed_handler.append(callback)
@@ -479,6 +497,18 @@ class BoundField(Generic[FieldValueType]):
         # Pass a transformed value to the send function.
         self._instance.processed_by_fields(send_cmd)
 
+    def poll(self):
+        if not self._linked_receive_handlers:
+            raise RuntimeError("No receive handlers available for field.")
+
+        for rh in self._linked_receive_handlers:
+            # Should be one query per field, but could be multiple.
+            if rh.query:
+                self._instance.processed_by_fields(rh.query)
+                return
+
+        raise RuntimeError("No poll sequence available.")
+
     @property
     def default(self) -> FieldValueType:
         return self._default
@@ -517,52 +547,50 @@ class FieldsBase:
     """
     Base class for objects for Fields support.
 
-    Fields can be defined as Class attributes and then wired by decorators.
+    Fields can be defined as class attributes and then wired by decorators.
     """
-    __slots__ = "__fields_to_boundfields", "__data_receive_handler"
+    __slots__ = "__fields_to_boundfields", "__bytes_receive_handler"
 
     def __init__(self):
         self.__fields_to_boundfields: dict[Field[Any], BoundField[Any]] = {}
-        self.__data_receive_handler: list[BoundDataReceiveHandler] = []
+        self.__bytes_receive_handler: list[BoundMatchReceiveHandler] = []
 
         field_send_handler_mapping: dict[Field[Any], DataSendHandler] = {}
-        data_receive_handler_mapping: dict[str, DataReceiveHandler] = {}
+        match_receive_handler_mapping: dict[str, MatchReceiveHandler] = {}
         other_members_mapping: dict[str, Any] = {}
-        # TODO: Combine and optimize rounds?
+
         # Round 1
         # Iterate over all attributes only once!
         # Focus on class members of this class and derived ones.
         mros = iter_mros(type(self), FieldsBase)
 
         for attr, member in iter_merged_class_members(mros):
-            # Collect all DataSendHandler first.
+            # Collect all DataSendHandler and  first.
             if isinstance(member, DataSendHandler):
                 field_send_handler_mapping[member.field] = member
+
+            elif isinstance(member, MatchReceiveHandler):
+                # Collect MatchReceiveHandler for when all Fields are known.
+                match_receive_handler_mapping[attr] = member
+
             else:
-                # Collect all other pairs for round 2
+                # Collect all other pairs
                 other_members_mapping[attr] = member
 
-        # Round 2
-        # Now find all Fields and DataReceiveHandler next.
-        for attr, field_or_receivehandler in other_members_mapping.items():
-            if isinstance(field_or_receivehandler, Field):
+        for attr, field_def in other_members_mapping.items():
+            if isinstance(field_def, Field):
                 # Find send_handler if available
-                field_send_handler = field_send_handler_mapping.get(field_or_receivehandler)
+                field_send_handler = field_send_handler_mapping.get(field_def)
                 cls_send_func = field_send_handler.cls_send_func if field_send_handler else None
 
                 # Create a BoundField from Field
-                bound_field = BoundField(attr, self, field_or_receivehandler, cls_send_func)
+                bound_field = BoundField(attr, self, field_def, cls_send_func)
 
                 # Remember mapping between Field and corresponding BoundField instance.
-                self.__fields_to_boundfields[field_or_receivehandler] = bound_field
+                self.__fields_to_boundfields[field_def] = bound_field
 
-            elif isinstance(field_or_receivehandler, DataReceiveHandler):
-                # Collect DataReceiveHandler for round 3 when all Fields are known.
-                data_receive_handler_mapping[attr] = field_or_receivehandler
-
-        # Round 3
-        for attr, data_receive_handler_def in data_receive_handler_mapping.items():
-            if isinstance(data_receive_handler_def, DataReceiveHandlerForField):
+        for attr, data_receive_handler_def in match_receive_handler_mapping.items():
+            if isinstance(data_receive_handler_def, MatchReceiveHandlerForField):
                 field = data_receive_handler_def.field
                 bound_field = self.__fields_to_boundfields.get(field)
                 if bound_field is None:
@@ -570,7 +598,7 @@ class FieldsBase:
                     raise AttributeError(f"{field!r} is not a field suitable for device class: {self!r}. "
                                          f"Check correct decorator assignments.")
 
-                bound_data_receive_handler = BoundDataReceiveHandlerForField(
+                bound_data_receive_handler = BoundMatchReceiveHandlerForField(
                     self,
                     data_receive_handler_def.pattern,
                     data_receive_handler_def.cls_receive_func,
@@ -579,8 +607,8 @@ class FieldsBase:
                     data_receive_handler_def.continue_matching
                 )
 
-            elif isinstance(data_receive_handler_def, DataReceiveHandler):
-                bound_data_receive_handler = BoundDataReceiveHandler(
+            elif isinstance(data_receive_handler_def, MatchReceiveHandler):
+                bound_data_receive_handler = BoundMatchReceiveHandler(
                     self,
                     data_receive_handler_def.pattern,
                     data_receive_handler_def.cls_receive_func,
@@ -591,7 +619,7 @@ class FieldsBase:
                 continue
 
             setattr(self, attr, bound_data_receive_handler)
-            self.__data_receive_handler.append(bound_data_receive_handler)
+            self.__bytes_receive_handler.append(bound_data_receive_handler)
 
     def _get_bound_field(self, field: Field) -> BoundField:
         return self.__fields_to_boundfields[field]
@@ -605,7 +633,7 @@ class FieldsBase:
         """
 
         def receive_wrapper(cls_receive_func: Callable[["FieldsBase", re.Match[bytes]], None]):
-            return DataReceiveHandler(pattern, cls_receive_func, continue_matching)
+            return MatchReceiveHandler(pattern, cls_receive_func, continue_matching)
         return receive_wrapper
 
     def fields(self) -> Generator[BoundField[Any], None, None]:
@@ -614,33 +642,33 @@ class FieldsBase:
         """
         yield from self.__fields_to_boundfields.values()
 
-    def iter_receive_handlers(self) -> Generator[BoundDataReceiveHandler, None, None]:
-        yield from self.__data_receive_handler
+    def iter_receive_handlers(self) -> Generator[BoundMatchReceiveHandler, None, None]:
+        yield from self.__bytes_receive_handler
 
-    def iter_receive_handlers_for_field(self) -> Generator[BoundDataReceiveHandlerForField, None, None]:
+    def iter_receive_handlers_for_field(self) -> Generator[BoundMatchReceiveHandlerForField, None, None]:
         for drh in self.iter_receive_handlers():
-            if isinstance(drh, BoundDataReceiveHandlerForField):
+            if isinstance(drh, BoundMatchReceiveHandlerForField):
                 yield drh
 
-    def iter_receive_handlers_for_field_with_query(self) -> Generator[BoundDataReceiveHandlerForField, None, None]:
+    def iter_receive_handlers_for_field_with_query(self) -> Generator[BoundMatchReceiveHandlerForField, None, None]:
         for drh in self.iter_receive_handlers_for_field():
             if drh.query is not None:
                 yield drh
 
-    def received_packet_for_fields(self, data: bytes):
+    def packet_to_fields(self, data: bytes):
         """
         Data entry method for bytes being processed by fields of the object.
-        Pass it over to a packetizer or a connection.
+        Pass it over to a packetizer or a connection data receive output.
         """
         if DEBUG:
-            print(self, "received_packet_for_fields:", data)
+            print(self, "packet_to_fields:", data)
 
-        for receive_handler in self.__data_receive_handler:
-            do_continue = receive_handler(data)
-            if not do_continue:
+        for bytes_receive_handler in self.__bytes_receive_handler:
+            if not bytes_receive_handler(data):
+                # Do not continue. Successfully handled.
                 break
 
-    def processed_by_fields(self, data: Any):  # noqa: Default implementation for overloading.
+    def processed_by_fields(self, data: Any):
         """Default function for overloading to handle processed data from fields."""
         if DEBUG:
             print("processed_by_fields:", data)

@@ -13,6 +13,7 @@ Standalone and locally runnable examples for Fields:
 """
 
 import re
+from typing import Any
 
 from extools.fields import FieldsBase, Field
 from extools.fields.basic import StrField, IntField
@@ -27,9 +28,6 @@ class GenericProjector(FieldsDevice):
     # Common attributes for any projector
     input = StrField()
     lamp_hours = IntField(default=0, access=Field.Access.ReadOnly)
-
-    def __init__(self, name: str):
-        FieldsDevice.__init__(self, name)
 
 
 # Finally a specific driver implementation based on the GenericProjector
@@ -73,34 +71,22 @@ class Projector(GenericProjector):
         print("lamp_hours_received")
         return int(m.group(1))
 
+    def processed_by_fields(self, data: Any):
+        print("Sending:", data)
 
-# Create the instance which now requires a name.
+
+# Create the specific FieldsDevice instance which now requires a name.
 p = Projector("My projector")
-
-# Basic rotation ordered by most outdated values.
-# All of them are outdated or unknown for now so we're cycling through them
-print(p.get_next_query_field())
-print(p.get_next_query_field())
-print(p.get_next_query_field())
-print(p.get_next_query_field())
-print(p.get_next_query_field())
-
-next_field_receiver = p.get_next_query_field()
 
 
 print("# Receiving status packet")
 # Simulate more complex status packet
-p.received_packet_for_fields(b"STATUS:PWR=ON,INPUT=HDMI1,LAMPHOURS=200")
+p.packet_to_fields(b"STATUS:PWR=ON,INPUT=HDMI1,LAMPHOURS=200")
 #  > Got a status packet containing data for multiple fields!
-
-# All values have been updated recently and the values are still valid. Nothing has to be polled.
-print(p.get_next_query_field())  # None
-print(p.get_next_query_field())  # None
-
 
 print("# Receiving a variant of a status packet")
 # This does not match the general status packet format but still triggers the others.
-p.received_packet_for_fields(b"STATUS:INPUT=HDMI2,LAMPHOURS=300,PWR=OFF")
+p.packet_to_fields(b"STATUS:INPUT=HDMI2,LAMPHOURS=300,PWR=OFF")
 # The same packet is being chained through multiple field receivers.
 #  > power_received
 #  > input_received

@@ -26,9 +26,6 @@ class GenericProjector(FieldsBase):
     power = BoolField()
     lamp_hours = IntField(default=0, access=Field.Access.ReadOnly)
 
-    def __init__(self):
-        FieldsBase.__init__(self)
-
 
 # A specific implementation of a projector driver based on GenericProjector
 class Projector(GenericProjector):
@@ -83,7 +80,7 @@ class Projector(GenericProjector):
     def processed_by_fields(self, data: bytes):
         cmd = b"Please do " + data
         print("#TX", cmd)
-        # With DeviceIO later: self.connection.send(cmd)
+        # Sending with DeviceIO directly to device: self.send(data)
 
 
 # Create the instance
@@ -99,13 +96,13 @@ p.power.on_changed(power_changed_notification)
 
 
 # Simulate received commands from device
-p.received_packet_for_fields(b"PWR=ON")
-p.received_packet_for_fields(b"PWR=OFF")
+p.packet_to_fields(b"PWR=ON")
+p.packet_to_fields(b"PWR=OFF")
 
 
 # Default to actual value
 print(p.lamp_hours.value)  # 0
-p.received_packet_for_fields(b"LAMPHOURS=100")
+p.packet_to_fields(b"LAMPHOURS=100")
 print(p.lamp_hours.value)  # 100
 
 

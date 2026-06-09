@@ -53,17 +53,11 @@ class Programmer(FieldsBase):
     certification = ProgrammerCertification(default=ProgrammerCertification.CHOICES[0])
     skills = EnumField(Skills, default=Skills.NONE)
 
-    def __init__(self):
-        FieldsBase.__init__(self)
-
 
 # You can define fields in a class and specialize it with subclassing:
 class SomethingStandardFields(FieldsBase):
     name = StrField(value_set_validator=str.capitalize)
     age = IntField(value_set_validator=adults_only)
-
-    def __init__(self):
-        FieldsBase.__init__(self)
 
 
 # Now specialize a subtype:
