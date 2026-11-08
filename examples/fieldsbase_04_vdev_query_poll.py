@@ -16,8 +16,7 @@ import re
 
 from extools.fields import Field
 from extools.fields.basic import StrField, IntField
-from extools.interfaces import FieldsDevice
-from extools.deviceio import DeviceIO
+from extools.interfaces import FieldsDevice, DeviceIO
 from extools.connections import DeviceConnection
 from extools.packetizer.basic import CRLF
 

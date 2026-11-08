@@ -29,7 +29,8 @@ logger = getLogger(__name__)
 class VariableStore(FieldsBase):
     _instances: dict[Type["VariableStore"], set[int | str | None]] = {}
 
-    __slots__ = "_instance_name", "_autosave_interval", "_storage_data", "_unsaved_and_modified", "_timer", "_persistent", "_storage_path"
+    __slots__ = ("_instance_name", "_autosave_interval", "_storage_data", "_unsaved_and_modified", "_timer",
+                 "_persistent", "_storage_path")
 
     @classmethod
     def _register_instance(cls, instance: "VariableStore", instance_name: Optional[int | str]):

@@ -15,7 +15,7 @@ from logging import getLogger
 from typing import Iterable, Optional, Callable, Any, Generator, Type
 from functools import partial
 
-__VERSION__ = "0.0.3"
+__VERSION__ = "0.2.0"
 
 logger = getLogger(__name__)
 
@@ -45,13 +45,28 @@ MISSING = _Sentinel("MISSING")
 _exc_count = 0
 
 
-def callable_args_count(fn: Callable) -> int:
+_ignore_param_kinds = {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}
+
+
+def callable_args_info(fn: Callable) -> tuple[int, bool]:
+    """
+    Returns the number of arguments of a callable and a boolean if that callable is a class method.
+    Star parameters (*args, **kwargs) are not being counted.
+    """
     fn_sig = inspect.signature(fn)
-    return len(fn_sig.parameters)
+
+    # Ignore variable *args and **kwargs parameters.
+    parameters = [n for n, p in fn_sig.parameters.items() if p.kind not in _ignore_param_kinds]
+
+    num_args = len(parameters)
+    if num_args and next(iter(parameters)) in {"self", "cls"}:
+        return num_args, True
+
+    return num_args, False
 
 
 def short_dict_repr(d: dict) -> str:
-    return ",".join(f"{k!r}={v!r}" for k, v in d.items())
+    return ",".join(f"{k!r}: {v!r}" for k, v in d.items())
 
 
 def short_iter_repr(d: Iterable[Any]) -> str:
@@ -66,16 +81,16 @@ class FuncCaller:
         self._keywords = keywords
         self._partial = partial(func, *args, **keywords)
 
-        self._repr_text = (f"{type(self).__name__}('{self._name}': "
+        self._repr_text = (f"{type(self).__name__} {self._name}: "
                            f"{self._func.__module__}.{self._func}"
-                           f"({short_iter_repr(self._args)},{short_dict_repr(self._keywords)}))")
+                           f"({short_iter_repr(self._args)},{short_dict_repr(self._keywords)})")
 
     def __call__(self, *args, **kwargs):
         try:
             return self._partial(*args, **kwargs)
         except Exception as e:
             eidx = _get_exc_index()
-            msg = f"[EXC {eidx}]: Failed to execute {self._repr_text}: {e}"
+            msg = f"[EXC {eidx}]: Failed to execute:\n  {self._repr_text}:\n  Extra args:{short_iter_repr(args)} kwargs:{short_dict_repr(kwargs)}\n  {e}"
             print("# " + msg)
             logger.exception(msg)
 
@@ -103,7 +118,7 @@ def safe_call(function: Callable, *args, **kwargs) -> bool:
         return True
     except Exception as e:
         eidx = _get_exc_index()
-        msg = f"[EXC {eidx}]: Failed to execute function {function!r}: {e}"
+        msg = f"[EXC {eidx}]: Failed to execute {function!r}({short_iter_repr(args)},{short_dict_repr(kwargs)}): {e}"
         print("# " + msg)
         logger.exception(msg)
     return False
@@ -123,14 +138,15 @@ def safe_call_return(function: Callable, *args, **kwargs) -> Any:
 
     except Exception as e:
         eidx = _get_exc_index()
-        msg = f"[EXC {eidx}]: Failed to execute function {function!r}: {e}"
+        msg = f"[EXC {eidx}]: Failed to execute {function!r}({short_iter_repr(args)},{short_dict_repr(kwargs)}): {e}"
         print("# " + msg)
         logger.exception(msg)
         return e
 
 
 def iter_mros(cls: Type, only_base_class: Optional[Type] = None) -> Generator[Type, None, None]:
-    """Yields all super classes of a class.
+    """
+    Yields all super classes of a class.
     Optionally filters only subclasses of a specific type.
     By filtering you avoid classes like 'object'.
     """
@@ -195,21 +211,7 @@ def safe_getattr(obj, name: str) -> Any:
         return None
 
 
-# def dump_attrs(obj, filename: str):
-#     res = {}
-#     for attr, value in safe_dir_pairs(obj):
-#         try:
-#             res[attr] = repr(value)
-#         except Exception as e:
-#             res[attr] = "repr failed for attribute " + attr + " " + str(e)
-#
-#     file = File(filename, "w", encoding="utf-8")
-#     for k, v in res.items():
-#         file.write(f"{k}={v}\n")
-#     file.close()
-
-
-def re_pattern_repr(p: re.Pattern[str] | re.Pattern[bytes]) -> str:
+def re_pattern_repr(p: re.Pattern) -> str:
     """Creates a human readable representation from a RegEx pattern."""
     pattern = p.pattern
 

@@ -25,11 +25,13 @@ from logging import getLogger
 from enum import IntFlag, auto
 from typing import Callable, Any, Generator, ParamSpec, Optional, Generic, TypeVar, overload, NoReturn
 from time import monotonic
+from functools import partial
 
 from extools import (safe_call, safe_call_return, re_pattern_repr, iter_merged_class_members,
-                     iter_mros, FuncCaller, callable_args_count)
+                     iter_mros, FuncCaller, callable_args_info)
+from extools.registry import notify, track
 
-__all__ = ("MatchReceiveHandler", "MatchReceiveHandlerForField", "BoundMatchReceiveHandler",
+__all__ = ("MatchReceiveHandler", "MatchReceiveHandlerForField", "BoundMatchReceiveHandler", "int_range",
            "BoundMatchReceiveHandlerForField", "DataSendHandler", "Field", "BoundField", "FieldsBase", "fields")
 
 logger = getLogger(__name__)
@@ -203,12 +205,31 @@ class DataSendHandler(Generic[FieldValueType]):
         return f"{type(self).__name__}({self.field!r} -> {self.cls_send_func})"
 
 
-def just_pass_through_value(_instance: "FieldsBase",
-                            _field: "BoundField[FieldValueType]",
-                            set_value: Any
-                            ) -> FieldValueType:
+def just_pass_through_value(set_value: Any) -> FieldValueType:
     """Basic implementation of a validator. Validates everything and returns the same value."""
     return set_value
+
+
+def int_range(min_value: int | None, max_value: int | None) -> Callable[[Any], int]:
+    """Creates and returns an integer range validator. Upper and lower bounds can be defined."""
+    def in_int_range(min_value_: int | None, max_value_: int | None, value: int):
+        if min_value_ is not None and value < min_value_:
+            return min_value_
+        if max_value_ is not None and value > max_value_:
+            return max_value_
+        return int(value)
+    return partial(in_int_range, min_value, max_value)
+
+
+def float_range(min_value: float | None, max_value: float | None) -> Callable[[Any], float]:
+    """Creates and returns an float range validator. Upper and lower bounds can be defined."""
+    def in_float_range(min_value_: float | None, max_value_: float | None, value: int):
+        if min_value_ is not None and value < min_value_:
+            return min_value_
+        if max_value_ is not None and value > max_value_:
+            return max_value_
+        return float(value)
+    return partial(in_float_range, min_value, max_value)
 
 
 class Field(Generic[FieldValueType]):
@@ -256,7 +277,7 @@ class Field(Generic[FieldValueType]):
         # If it has 3 arguments then assume it's expecting (FieldsBase, BoundField, Value) as arguments.
         # If not then just pass a value as the first argument.
         try:
-            args_count = callable_args_count(value_set_validator)
+            args_count, _ = callable_args_info(value_set_validator)
         except ValueError:
             # Triggers on some builtins like 'str'
             args_count = 1  # We don't know. Treat it like a custom function
@@ -408,7 +429,7 @@ class BoundField(Generic[FieldValueType]):
 
     def create_setter_func(self,
                            *arg: FieldValueType,
-                           name: str = "a_setter_func"
+                           name: str = "anonymous_setter_func"
                            ) -> Callable[[FieldValueType], None] | Callable[[], None]:
         if self._field_def.access is Field.Access.ReadOnly:
             raise TypeError("'create_setter_func' does not apply to ReadOnly fields.")
@@ -464,6 +485,7 @@ class BoundField(Generic[FieldValueType]):
 
         # Remember time of the current value's arrival
         self._value_timestamp = monotonic()
+        notify()
 
         # It has been changed and emulated values are ok.
         if changed and (is_live_change or self._emulated):
@@ -620,6 +642,8 @@ class FieldsBase:
 
             setattr(self, attr, bound_data_receive_handler)
             self.__bytes_receive_handler.append(bound_data_receive_handler)
+
+        track(self)
 
     def _get_bound_field(self, field: Field) -> BoundField:
         return self.__fields_to_boundfields[field]

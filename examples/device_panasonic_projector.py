@@ -13,11 +13,10 @@ Generic Panasonic driver
 import re
 from typing import Any
 
-from extools.deviceio import DeviceIO
-from extools.deviceio.connections import TCPConnection
+from extools.interfaces import DeviceIO
+from extools.connections import TCPConnection
 from extools.packetizer.basic import STXETX
-from extools.events import TimedIteratedCallback
-
+from extools.sequences import TimedIteratedCallback
 from extools.interfaces.projector import Projector, KeyPressCommands
 
 
@@ -74,9 +73,9 @@ class PanasonicProjector(Projector, DeviceIO):
         self._p_id: bytes = b"ADZZ" if p_id == 0 else f"AD{p_id:02}".encode()
 
         Projector.__init__(self, name)
-        DeviceIO.__init__(self, connection, STXETX(), self.received_packet_for_fields)
+        DeviceIO.__init__(self, connection, STXETX(), self.packet_to_fields)
 
-        self._polltimer = TimedIteratedCallback(self.QUERY_COMMANDS, True, 10, False, self._poll_request)
+        self._polltimer = TimedIteratedCallback(self._poll_request, self.QUERY_COMMANDS, True, 10, False)
         self._poll_func = ""
 
     def _poll_request(self, cmd: bytes):
@@ -157,10 +156,6 @@ class PanasonicProjector(Projector, DeviceIO):
         print("#TX CMD:", data)
         data = b"\x02" + self._p_id + b";" + data + b"\x03"
         self.send(data)  # or directly self.connection.send(data)
-
-    def send(self, data: bytes):
-        print("#TX", self, data)
-        self.connection.send(data)
 
 
 def test_device():

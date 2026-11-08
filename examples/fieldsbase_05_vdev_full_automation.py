@@ -14,17 +14,9 @@ Demo of a fully automated polling system.
 
 import re
 
-try:
-    # Don't ask!
-    from emulated import check_extron_or_hook_emulated
-    check_extron_or_hook_emulated()
-except ImportError:
-    pass
-
 from extools.fields import Field
 from extools.fields.basic import StrField, IntField
-from extools.interfaces import FieldsDevice
-from extools.deviceio import DeviceIO
+from extools.interfaces import FieldsDevice, DeviceIO
 from extools.connections import DeviceConnection
 from extools.packetizer.basic import CRLF
 

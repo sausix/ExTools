@@ -60,4 +60,6 @@ class Projector(FieldsDevice):
     videomute = BoolField(default=False)
     input = StrField()
     lamp_hours = IntField(default=0, access=IntField.Access.ReadOnly)
+    lamp2_hours = IntField(default=0, access=IntField.Access.ReadOnly)
+    operation_hours = IntField(default=0, access=IntField.Access.ReadOnly)
     key_press_emulation = EnumField(KeyPressCommands, access=IntField.Access.WriteOnly)

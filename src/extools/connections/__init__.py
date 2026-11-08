@@ -15,6 +15,7 @@ The available connection implementations including:
 - SerialConnection
 """
 
+import socket
 from typing import Optional, Callable
 from time import monotonic
 from logging import getLogger
@@ -24,15 +25,18 @@ from extools import safe_call
 from extools.fields import FieldsBase
 from extools.fields.basic import BoolField
 from extools.packetizer import BasePacketizer
+from extools.registry import notify
 
 from extronlib.interface import EthernetClientInterface, SerialInterface
 from extronlib.system import Timer, Wait
 from extronlib.device import ProcessorDevice, SPDevice, AdapterDevice
 
 
-__all__ = "DeviceConnection", "TCPConnection", "SSHConnection", "UDPConnection", "SerialConnection", "SerialPortDevice", "VirtualDeviceConnection"
+__all__ = ("DeviceConnection", "TCPConnection", "SSHConnection", "UDPConnection", "SerialConnection",
+           "SerialPortDevice", "VirtualDeviceConnection")
 
 DEBUG = False
+DEBUG_DATA = False
 
 logger = getLogger(__name__)
 
@@ -53,7 +57,7 @@ class DeviceConnection(FieldsBase):
     """
 
     __slots__ = ("_encoding", "_on_receive", "_last_rx", "_last_tx", "_wait_rx_timeout", "_wait_tx_timeout",
-                 "_rx_timeout", "_tx_timeout", "_rx_timeout_handler", "_tx_timeout_handler")
+                 "_rx_timeout", "_tx_timeout", "_rx_timeout_handler", "_tx_timeout_handler", "_on_error")
 
     # Status of being connected or not (or undefined: None)
     connected = BoolField(default=False, access=BoolField.Access.ReadOnly)
@@ -150,11 +154,13 @@ class DeviceConnection(FieldsBase):
         self._on_receive = new_handler
 
     def on_receive(self, new_data: bytes):
-        pass
+        """Default callback function for overloading, called when connection has received data."""
+        if DEBUG_DATA:
+            print("Received:", self, new_data)
 
     def send(self, data: bytes):
         """Abstract send function which needs to be overridden by a subclass."""
-        raise NotImplementedError("send has not been overridden.")
+        raise NotImplementedError("send has not been implemented in a subclass.")
 
     def send_text(self, data: str):
         """Helper function to send strings directly. They get encoded to bytes."""
@@ -163,17 +169,16 @@ class DeviceConnection(FieldsBase):
         self.send(data.encode(self._encoding))
 
     def _got_rx(self, new_data: bytes):
-        if DEBUG:
+        if DEBUG and DEBUG_DATA:
             print(repr(self), "received:", new_data)
         self._last_rx = monotonic()
         if self._wait_rx_timeout:
             self._wait_rx_timeout.Restart()
         self.rx_timeout.received_value(False)
-        # self.connected.received_value(True)
         safe_call(self._on_receive, new_data)
 
     def _got_tx(self, data):
-        if DEBUG:
+        if DEBUG and DEBUG_DATA:
             print(repr(self), "sending:", data)
         self._last_tx = monotonic()
         if self._wait_tx_timeout:
@@ -205,7 +210,7 @@ class VirtualDeviceConnection(DeviceConnection):
 
     def _received_packet(self, packet: bytes):
         """Packetized data to be processed by a virtual device."""
-        if DEBUG:
+        if DEBUG and DEBUG_DATA:
             print(repr(self), "received packet:", packet)
 
     def _emit_bytes(self, new_data: bytes):
@@ -231,43 +236,49 @@ class _IPConnection(DeviceConnection):
         self._protocol = protocol
         self._connection = EthernetClientInterface(host, port, protocol, Credentials=credentials, bufferSize=buffersize)
         self._connection.ReceiveData = self.__ethernet_connection_received
-        self._connection.Error = self.__ethernet_connection_error
+
+        # Error events not fully implemented by Extron
+        # self._connection.Error = self.__ethernet_connection_error  # noqa: Unresolved attribute reference Error for class EthernetClientInterface
 
     def __ethernet_connection_received(self, _connection: EthernetClientInterface, new_data: bytes):
         self._got_rx(new_data)
 
-    def __ethernet_connection_error(self, *args):
-        if DEBUG:
-            print(repr(self), "errored:", args)
-        logger.error(repr(args))
-
     def send(self, data: bytes):
         self._got_tx(data)
         self._connection.Send(data)
+
+    @property
+    def socket(self) -> Optional[socket.socket]:
+        if hasattr(self._connection, "_client"):
+            return self._connection._client  # noqa
+        return None
 
     def __repr__(self):
         return f"{type(self).__name__}({self._protocol}://{self._host}:{self._port})"
 
 
 class _StreamConnection(_IPConnection):
-    DEFAULT_AUTO_RECONNECT = 5
+    DEFAULT_AUTO_RECONNECT = 3
 
     __slots__ = ("_handler_connected", "_handler_disconnected", "__reconnect_timer", "_auto_reconnect",
-                 "_connect_timeout", "_connect_wanted")
+                 "_connect_timeout", "_connect_wanted", "_keepalive", "_connecting")
 
     def __init__(self,
                  host: str, port: int, protocol: str,
                  credentials: Optional[tuple[str, str]] = None,
                  auto_connect=True,
-                 connect_timeout: Optional[int | float] = None,
+                 connect_timeout: Optional[int | float] = 5,
                  auto_reconnect: Optional[int | float | bool] = True,
+                 socket_keepalive=True,
                  encoding="utf-8"):
         _IPConnection.__init__(self, host, port, protocol, credentials, encoding=encoding)
+        self._keepalive = socket_keepalive
         self._connection.Connected = self.__ethernet_connection_connected
         self._connection.Disconnected = self.__ethernet_connection_disconnected
 
         self._handler_connected: Callable[[], None] = self.on_connected
         self._handler_disconnected: Callable[[], None] = self.on_disconnected
+        self._connecting = False
 
         # Prepare timer for auto reconnect feature.
         if auto_reconnect in {None, False, 0}:
@@ -290,6 +301,7 @@ class _StreamConnection(_IPConnection):
 
         self._connect_timeout = connect_timeout
         self._connect_wanted = False
+
         if auto_connect:
             self.connect()
 
@@ -302,12 +314,10 @@ class _StreamConnection(_IPConnection):
     def __ethernet_connection_connected(self, _connection: EthernetClientInterface, _state: str):
         if DEBUG:
             print(repr(self), "Backend has connected.")
-        # self._last_rx = None
-        # self._last_tx = None
-        # if self._wait_rx_timeout:
-        #     self._wait_rx_timeout.Restart()
-        # if self._wait_tx_timeout:
-        #     self._wait_tx_timeout.Restart()
+
+        if self._keepalive:
+            self._socket_keepalive()
+
         self.connected.received_value(True)
         safe_call(self._handler_connected)
 
@@ -317,15 +327,29 @@ class _StreamConnection(_IPConnection):
         self.connected.received_value(False)
         safe_call(self._handler_disconnected)
 
-        # self._last_rx = None
-        # self._last_tx = None
-        # if self._wait_rx_timeout:
-        #     self._wait_rx_timeout.Cancel()
-        # if self._wait_tx_timeout:
-        #     self._wait_tx_timeout.Cancel()
         if isinstance(self.__reconnect_timer, Timer):
             # We want automatic reconnect. Restart the timer to a full cycle.
             self.__reconnect_timer.Restart()
+
+    def _socket_keepalive(self):
+        if DEBUG:
+            print(repr(self), "# Enabling socket keepalive")
+        s = self.socket
+        if s is None:
+            print(repr(self), "# Socket not found!")
+            return
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 10)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 20000)
+        if DEBUG:
+            print(repr(self), "Socket modified for keep alive. Options:",
+                  s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+                  s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
+                  s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
+                  s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),
+                  s.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT))
 
     def connect(self, timeout: Optional[float] = None) -> str:
         if DEBUG:
@@ -343,7 +367,15 @@ class _StreamConnection(_IPConnection):
 
         if timeout is None:
             timeout = self._connect_timeout
-        return self._connection.Connect(timeout)
+        self._connecting = True
+        notify()
+        try:
+            status = self._connection.Connect(timeout)
+        finally:
+            self._connecting = False
+            notify()
+
+        return status
 
     def reconnect(self) -> str:
         if DEBUG:
@@ -390,20 +422,25 @@ class _StreamConnection(_IPConnection):
 
     def on_connected(self):
         """Default callback function for overloading, called when connection has been opened."""
+        if DEBUG:
+            print("Connected:", self)
 
     def on_disconnected(self):
         """Default callback function for overloading, called when connection has been closed."""
+        if DEBUG:
+            print("Disconnected:", self)
 
 
 class TCPConnection(_StreamConnection):
     def __init__(self,
                  host: str, port: int,
                  auto_connect=True,
-                 connect_timeout: Optional[int | float] = None,
+                 connect_timeout: Optional[int | float] = 5,
                  auto_reconnect: Optional[int | float | bool] = True,
+                 socket_keepalive: bool = True,
                  encoding="utf-8"):
         _StreamConnection.__init__(self, host, port, "TCP", None, auto_connect, connect_timeout,
-                                   auto_reconnect, encoding=encoding)
+                                   auto_reconnect, socket_keepalive, encoding=encoding)
 
 
 class SSHConnection(_StreamConnection):
